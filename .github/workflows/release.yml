@@ -8,7 +8,7 @@ name: Release
 #   4. Tags that commit as v<version> and pushes the tag (tags are never moved).
 #   5. Creates the GitHub release with the given title and notes since the previous tag.
 #   6. Generates the docs and force-pushes them to the `docs` branch.
-#   7. Uploads VERSION.zip to S3, which starts the publish pipeline.
+#   7. Calls publish.yml, which builds, tests and publishes the package to npm, then uploads VERSION.zip to S3.
 
 on:
   workflow_dispatch:
@@ -25,7 +25,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: 'Dry run: compute the version and commit locally, but do not push, tag, release, or publish'
+        description: 'Dry run: compute the version and commit locally, build and test the package, and run npm publish --dry-run, but do not push, tag, release, publish, or upload to S3'
         required: false
         type: boolean
         default: false
@@ -39,12 +39,12 @@ env:
   GH_TOKEN: ${{github.token}}
   DEPLOY_KEY_SECRET_ID: github-deploy-key/${{ github.repository }}
   CI_IOT_CONTAINERS: arn:aws:iam::123124136734:role/CRT_IoT_Containers
-  CI_V2_RELEASE_S3_ROLE: arn:aws:iam::180635532705:role/CI_V2_RELEASE_S3_ROLE
-  VERSION_SECRET_ID: ci/javascript_v2_version
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -176,23 +176,6 @@ jobs:
         # but with 1 additional "update docs" commit.
         run: git push --force origin HEAD:refs/heads/docs
 
-      - name: Configure AWS credentials (publish)
-        if: ${{ !inputs.dry_run }}
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.CI_V2_RELEASE_S3_ROLE }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Create VERSION file and trigger publish
-        if: ${{ !inputs.dry_run }}
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          echo "$VERSION" > VERSION
-          zip VERSION.zip VERSION
-          S3_URL=$(aws secretsmanager get-secret-value --secret-id "$VERSION_SECRET_ID" --query SecretString --output text)
-          aws s3 cp VERSION.zip "$S3_URL"
-
       - name: Dry run summary
         if: ${{ inputs.dry_run }}
         env:
@@ -201,4 +184,14 @@ jobs:
           RELEASE_TITLE: ${{ inputs.release_title }}
         run: |
           git show --stat HEAD~1
-          echo "Dry run: skipped push to main, tag $TAG_NAME, release '$RELEASE_TITLE' (notes since $PREV_TAG), docs push, and publish"
+          echo "Dry run: skipped push to main, tag $TAG_NAME, release '$RELEASE_TITLE' (notes since $PREV_TAG), and docs push. The publish workflow runs npm publish --dry-run and skips the S3 upload."
+
+  publish:
+    needs: release
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.release.outputs.version }}
+      dry_run: ${{ inputs.dry_run }}
+    permissions:
+      id-token: write
+      contents: read

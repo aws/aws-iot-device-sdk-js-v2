@@ -1,0 +1,172 @@
+name: Publish
+
+# Called by release.yml after the release is tagged. Each job starts only after the previous one passes:
+#   build -> test -> npm-publish -> verify -> s3-upload
+# npm trusted publishing is registered for release.yml, the calling workflow, so no npm token is used.
+# On a dry run, build and test run from main, npm-publish runs npm publish --dry-run, and verify and s3-upload are skipped.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'The version to publish, for example 1.2.3'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run: build and test from main and run npm publish --dry-run, without publishing or uploading to S3'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write   # Required for OIDC authentication with AWS and npm
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  PACKAGE_NAME: aws-iot-device-sdk-v2
+  VERSION: ${{ inputs.version }}
+  # A dry run does not push the tag, so it builds from main instead.
+  SOURCE_REF: ${{ inputs.dry_run && 'main' || format('v{0}', inputs.version) }}
+  CI_PUBSUB_ROLE: arn:aws:iam::180635532705:role/CI_PubSub_Role
+  CI_V2_RELEASE_S3_ROLE: arn:aws:iam::180635532705:role/CI_V2_RELEASE_S3_ROLE
+  VERSION_SECRET_ID: ci/javascript_v2_version
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '16'
+
+      - name: Check the version is not on npm yet
+        run: |
+          if npm view "$PACKAGE_NAME@$VERSION" version --prefer-online 2>/dev/null | grep -qx "$VERSION"; then
+            echo "$VERSION is already on npm, cut a new release to publish another version."
+            exit 1
+          fi
+          echo "$VERSION is not on npm yet."
+
+      - name: Set the package version
+        run: |
+          sed -i -E "s/\"version\": \".+\"/\"version\": \"${VERSION}\"/" package.json
+          grep -q "\"version\": \"${VERSION}\"" package.json
+
+      - name: Build and pack
+        run: |
+          npm install
+          npm pack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ env.PACKAGE_NAME }}-${{ inputs.version }}.tgz
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '16'
+
+      - name: Configure AWS credentials (PubSub)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CI_PUBSUB_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run the mqtt5_x509 sample against the package
+        working-directory: samples/node/mqtt/mqtt5_x509
+        run: |
+          aws secretsmanager get-secret-value --secret-id "ci/PubSub/cert" --query SecretString --output text > "$RUNNER_TEMP/certificate.pem"
+          aws secretsmanager get-secret-value --secret-id "ci/PubSub/key" --query SecretString --output text > "$RUNNER_TEMP/privatekey.pem"
+          ENDPOINT=$(aws secretsmanager get-secret-value --secret-id "ci/endpoint" --query SecretString --output text)
+          npm install "$RUNNER_TEMP/package/$PACKAGE_NAME-$VERSION.tgz"
+          npm run tsc
+          node dist/index.js --endpoint "$ENDPOINT" --cert "$RUNNER_TEMP/certificate.pem" --key "$RUNNER_TEMP/privatekey.pem"
+
+  npm-publish:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+
+      # Node 24 includes npm 11.5.1+, which trusted publishing requires.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Publish to npm
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish "$PACKAGE_NAME-$VERSION.tgz" --dry-run
+          else
+            npm publish "$PACKAGE_NAME-$VERSION.tgz"
+          fi
+
+  verify:
+    needs: npm-publish
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait until npm serves the new version
+        run: |
+          # Retry with exponential backoff (15s doubling to a 2 minute cap) for up to 15 minutes.
+          delay=15
+          max_delay=120
+          deadline=$((SECONDS + 900))
+          until npm view "$PACKAGE_NAME@$VERSION" version --prefer-online 2>/dev/null | grep -qx "$VERSION"; do
+            if [ $((SECONDS + delay)) -gt $deadline ]; then
+              echo "$VERSION is still not visible on npm after 15 minutes."
+              exit 1
+            fi
+            echo "$VERSION is not visible on npm yet, retrying in ${delay}s."
+            sleep "$delay"
+            delay=$((delay * 2))
+            [ $delay -gt $max_delay ] && delay=$max_delay
+          done
+          echo "$VERSION is on npm."
+
+  s3-upload:
+    needs: verify
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials (release S3)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CI_V2_RELEASE_S3_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload the VERSION file to S3
+        run: |
+          echo "$VERSION" > VERSION
+          zip VERSION.zip VERSION
+          S3_URL=$(aws secretsmanager get-secret-value --secret-id "$VERSION_SECRET_ID" --query SecretString --output text)
+          aws s3 cp VERSION.zip "$S3_URL"
