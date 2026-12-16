@@ -1,9 +1,9 @@
 name: Publish
 
-# Called by release.yml after the release is tagged. Each job starts only after the previous one passes:
+# Called by release.yml before anything is pushed. Each job starts only after the previous one passes:
 #   build -> test -> npm-publish -> verify -> s3-upload
 # npm trusted publishing is registered for release.yml, the calling workflow, so no npm token is used.
-# On a dry run, build and test run from main, npm-publish runs npm publish --dry-run, and verify and s3-upload are skipped.
+# On a dry run, npm-publish runs npm publish --dry-run, and verify and s3-upload are skipped.
 
 on:
   workflow_call:
@@ -12,8 +12,12 @@ on:
         description: 'The version to publish, for example 1.2.3'
         required: true
         type: string
+      sha:
+        description: 'The main commit to build the package from'
+        required: true
+        type: string
       dry_run:
-        description: 'Dry run: build and test from main and run npm publish --dry-run, without publishing or uploading to S3'
+        description: 'Dry run: build and test the package and run npm publish --dry-run, without publishing or uploading to S3'
         required: false
         type: boolean
         default: false
@@ -26,8 +30,6 @@ env:
   AWS_REGION: us-east-1
   PACKAGE_NAME: aws-iot-device-sdk-v2
   VERSION: ${{ inputs.version }}
-  # A dry run does not push the tag, so it builds from main instead.
-  SOURCE_REF: ${{ inputs.dry_run && 'main' || format('v{0}', inputs.version) }}
   CI_PUBSUB_ROLE: arn:aws:iam::180635532705:role/CI_PubSub_Role
   CI_V2_RELEASE_S3_ROLE: arn:aws:iam::180635532705:role/CI_V2_RELEASE_S3_ROLE
   VERSION_SECRET_ID: ci/javascript_v2_version
@@ -39,7 +41,7 @@ jobs:
       - name: Checkout the release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -59,6 +61,12 @@ jobs:
           sed -i -E "s/\"version\": \".+\"/\"version\": \"${VERSION}\"/" package.json
           grep -q "\"version\": \"${VERSION}\"" package.json
 
+      # Matches the README change release.yml commits, so the package README is the same as the tagged one.
+      - name: Update README
+        run: |
+          sed -i -r "s/.*Latest released version:.*/Latest released version: v${VERSION}/" README.md
+          grep -q "Latest released version: v${VERSION}" README.md
+
       - name: Build and pack
         run: |
           npm install
@@ -77,7 +85,7 @@ jobs:
       - name: Checkout the release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ inputs.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v4

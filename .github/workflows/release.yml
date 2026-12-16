@@ -1,14 +1,13 @@
 name: Release
 
-# This workflow cuts a new release:
-#   1. Finds the previous vMAJOR.MINOR.PATCH tag and computes the next version
-#      (patch -> {major}.{minor}.{patch+1}, minor -> {major}.{minor+1}.0).
-#   2. Updates the "Latest released version" line in README.md.
-#   3. Commits ("[v<version>] <title>") and pushes the change to main using the deploy key.
-#   4. Tags that commit as v<version> and pushes the tag (tags are never moved).
-#   5. Creates the GitHub release with the given title and notes since the previous tag.
-#   6. Generates the docs and force-pushes them to the `docs` branch.
-#   7. Calls publish.yml, which builds, tests and publishes the package to npm, then uploads VERSION.zip to S3.
+# This workflow cuts a new release. Nothing is pushed until the package is published to npm.
+#   prepare:  Finds the previous vMAJOR.MINOR.PATCH tag, computes the next version
+#             (patch -> {major}.{minor}.{patch+1}, minor -> {major}.{minor+1}.0) and records the main commit.
+#   publish:  Calls publish.yml, which builds and tests the package from that commit, publishes it to npm,
+#             and uploads VERSION.zip to S3.
+#   finalize: Updates the "Latest released version" line in README.md, commits ("[v<version>] <title>")
+#             on top of that commit and pushes it to main using the deploy key, tags it as v<version>
+#             (tags are never moved), creates the GitHub release, and force-pushes the docs to the `docs` branch.
 
 on:
   workflow_dispatch:
@@ -25,7 +24,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: 'Dry run: compute the version and commit locally, build and test the package, and run npm publish --dry-run, but do not push, tag, release, publish, or upload to S3'
+        description: 'Dry run: compute the version, build and test the package, run npm publish --dry-run, and commit locally, but do not publish, upload to S3, push, tag, or release'
         required: false
         type: boolean
         default: false
@@ -41,10 +40,62 @@ env:
   CI_IOT_CONTAINERS: arn:aws:iam::123124136734:role/CRT_IoT_Containers
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prev_tag: ${{ steps.version.outputs.prev_tag }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute next version from previous tag
+        id: version
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type }}
+        run: |
+          # Highest vMAJOR.MINOR.PATCH tag; skips beta/rc tags.
+          PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+          if [ -z "$PREV_TAG" ]; then
+            echo " No previous vMAJOR.MINOR.PATCH tag found"
+            exit 1
+          fi
+
+          IFS=. read -r MAJOR MINOR PATCH <<< "${PREV_TAG#v}"
+          case "$RELEASE_TYPE" in
+            patch) PATCH=$((PATCH + 1)) ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            *) echo "Unknown release type: $RELEASE_TYPE"; exit 1 ;;
+          esac
+          VERSION="${MAJOR}.${MINOR}.${PATCH}"
+
+          echo "Previous tag: $PREV_TAG -> new version: $VERSION"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          # The main commit the package is built from and the release commit is added on top of.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: prepare
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      sha: ${{ needs.prepare.outputs.sha }}
+      dry_run: ${{ inputs.dry_run }}
+    permissions:
+      id-token: write
+      contents: read
+
+  finalize:
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
     steps:
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -73,10 +124,10 @@ jobs:
           EOF
           chmod 600 ~/.ssh/config
 
-      - name: Checkout repository
+      - name: Checkout the published commit
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -86,41 +137,16 @@ jobs:
           git config --local user.email "aws-sdk-common-runtime@amazon.com"
           git config --local user.name "aws-crt-bot"
 
-      - name: Compute next version from previous tag
-        id: version
-        env:
-          RELEASE_TYPE: ${{ inputs.release_type }}
-        run: |
-          # Highest vMAJOR.MINOR.PATCH tag; skips beta/rc tags.
-          PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
-          if [ -z "$PREV_TAG" ]; then
-            echo " No previous vMAJOR.MINOR.PATCH tag found"
-            exit 1
-          fi
-
-          IFS=. read -r MAJOR MINOR PATCH <<< "${PREV_TAG#v}"
-          case "$RELEASE_TYPE" in
-            patch) PATCH=$((PATCH + 1)) ;;
-            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
-            *) echo "Unknown release type: $RELEASE_TYPE"; exit 1 ;;
-          esac
-          VERSION="${MAJOR}.${MINOR}.${PATCH}"
-
-          echo "Previous tag: $PREV_TAG -> new version: $VERSION"
-          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Update README
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           sed -i -r "s/.*Latest released version:.*/Latest released version: v${VERSION}/" README.md
           grep -q "Latest released version: v${VERSION}" README.md
 
       - name: Commit version bump
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TITLE: ${{ inputs.release_title }}
         run: |
           git add README.md
@@ -128,12 +154,14 @@ jobs:
 
       - name: Push to main
         if: ${{ !inputs.dry_run }}
-        run: git push origin main
+        # The checkout is detached at the published commit, so push HEAD to main.
+        # This fails if main has moved since the release started.
+        run: git push origin HEAD:refs/heads/main
 
       - name: Tag the version commit
         if: ${{ !inputs.dry_run }}
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
         run: |
           git tag "$TAG_NAME"
           git push origin "refs/tags/$TAG_NAME"
@@ -141,8 +169,8 @@ jobs:
       - name: Create GitHub release
         if: ${{ !inputs.dry_run }}
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag }}
-          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
           RELEASE_TITLE: ${{ inputs.release_title }}
         run: |
           # Major version 0 is a pre-release.
@@ -165,7 +193,7 @@ jobs:
 
       - name: Commit documentation
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
         run: |
           git add --force docs/
           git commit --message="Update Docs: ${TAG_NAME}"
@@ -179,19 +207,9 @@ jobs:
       - name: Dry run summary
         if: ${{ inputs.dry_run }}
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag }}
-          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
           RELEASE_TITLE: ${{ inputs.release_title }}
         run: |
           git show --stat HEAD~1
-          echo "Dry run: skipped push to main, tag $TAG_NAME, release '$RELEASE_TITLE' (notes since $PREV_TAG), and docs push. The publish workflow runs npm publish --dry-run and skips the S3 upload."
-
-  publish:
-    needs: release
-    uses: ./.github/workflows/publish.yml
-    with:
-      version: ${{ needs.release.outputs.version }}
-      dry_run: ${{ inputs.dry_run }}
-    permissions:
-      id-token: write
-      contents: read
+          echo "Dry run: ran npm publish --dry-run and skipped the S3 upload, push to main, tag $TAG_NAME, release '$RELEASE_TITLE' (notes since $PREV_TAG), and docs push."
