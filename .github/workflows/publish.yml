@@ -109,6 +109,7 @@ jobs:
           aws secretsmanager get-secret-value --secret-id "ci/PubSub/cert" --query SecretString --output text > "$RUNNER_TEMP/certificate.pem"
           aws secretsmanager get-secret-value --secret-id "ci/PubSub/key" --query SecretString --output text > "$RUNNER_TEMP/privatekey.pem"
           ENDPOINT=$(aws secretsmanager get-secret-value --secret-id "ci/endpoint" --query SecretString --output text)
+          npm install --only=dev --ignore-scripts
           npm install "$RUNNER_TEMP/package/$PACKAGE_NAME-$VERSION.tgz"
           npm run tsc
           node dist/index.js --endpoint "$ENDPOINT" --cert "$RUNNER_TEMP/certificate.pem" --key "$RUNNER_TEMP/privatekey.pem"
