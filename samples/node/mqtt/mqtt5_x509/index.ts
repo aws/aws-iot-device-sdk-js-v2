@@ -83,7 +83,7 @@ async function runSample() {
     // Event handler for when any message is received
     client.on('messageReceived', (eventData: mqtt5.MessageReceivedEvent) => {
         const message = eventData.message;
-        const payload = message.payload ? Buffer.from(message.payload).toString('utf-8') : '';
+        const payload = message.payload ? Buffer.from(message.payload as ArrayBuffer).toString('utf-8') : '';
         console.log(`==== Received message from topic '${message.topicName}': ${payload} ====\n`);
         
         receivedCount++;
