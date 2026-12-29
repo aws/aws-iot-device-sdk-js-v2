@@ -48,7 +48,6 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       prev_tag: ${{ steps.version.outputs.prev_tag }}
-      sha: ${{ steps.version.outputs.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,8 +80,6 @@ jobs:
           echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-          # The main commit the package is built from and the release commit is added on top of.
-          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -95,7 +92,7 @@ jobs:
       - name: Checkout the release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -144,7 +141,7 @@ jobs:
       - name: Checkout the release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
@@ -214,7 +211,7 @@ jobs:
       - name: Checkout the tested commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
