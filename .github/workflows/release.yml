@@ -1,14 +1,12 @@
 name: Release
 
-# This workflow cuts a new release:
-#   1. Finds the previous vMAJOR.MINOR.PATCH tag and computes the next version
-#      (patch -> {major}.{minor}.{patch+1}, minor -> {major}.{minor+1}.0).
-#   2. Updates the "Latest released version" line in README.md.
-#   3. Commits ("[v<version>] <title>") and pushes the change to main using the deploy key.
-#   4. Tags that commit as v<version> and pushes the tag (tags are never moved).
-#   5. Creates the GitHub release with the given title and notes since the previous tag.
-#   6. Generates the docs and force-pushes them to the `docs` branch.
-#   7. Uploads VERSION.zip to S3, which starts the publish pipeline.
+# This workflow completes every GitHub release operation before publishing to npm.
+#   prepare:  Finds the previous vMAJOR.MINOR.PATCH tag and computes the next version and tag.
+#   build:    Updates the package version and README, then builds the package tarball from the selected commit.
+#   test:     Tests the package tarball before any release changes are pushed.
+#   finalize: Updates README.md, pushes the release commit to main, tags it as v<version>, creates the
+#             GitHub release, and force-pushes the generated documentation to the `docs` branch.
+#   publish:  Calls publish.yml to publish the existing tarball to npm and verify it.
 
 on:
   workflow_dispatch:
@@ -25,66 +23,46 @@ on:
         required: true
         type: string
       dry_run:
-        description: 'Dry run: compute the version and commit locally, but do not push, tag, release, or publish'
+        description: 'Dry run: compute the version, build and test the package, create release commits locally, and run npm publish --dry-run without pushing, tagging, releasing, or publishing to npm'
         required: false
         type: boolean
         default: false
 
 permissions:
-  id-token: write   # Required for OIDC authentication with AWS
-  contents: write   # Required to checkout and create the release
+  contents: read
 
 env:
   AWS_REGION: us-east-1
-  GH_TOKEN: ${{github.token}}
+  PACKAGE_NAME: aws-iot-device-sdk-v2
   DEPLOY_KEY_SECRET_ID: github-deploy-key/${{ github.repository }}
   CI_IOT_CONTAINERS: arn:aws:iam::123124136734:role/CRT_IoT_Containers
-  CI_V2_RELEASE_S3_ROLE: arn:aws:iam::180635532705:role/CI_V2_RELEASE_S3_ROLE
-  VERSION_SECRET_ID: ci/javascript_v2_version
+  CI_PUBSUB_ROLE: arn:aws:iam::180635532705:role/CI_PubSub_Role
 
 jobs:
-  release:
+  prepare:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prev_tag: ${{ steps.version.outputs.prev_tag }}
     steps:
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.CI_IOT_CONTAINERS }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Retrieve deploy key and setup SSH
+      - name: Verify release source
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          # Retrieve the private key from Secrets Manager
-          DEPLOY_KEY=$(aws secretsmanager get-secret-value --secret-id "$DEPLOY_KEY_SECRET_ID" --query SecretString --output text | jq -r '.private_key')
-          # Set up SSH configuration
-          mkdir -p ~/.ssh
-          echo "$DEPLOY_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-
-          # Add GitHub to known hosts to avoid host verification prompt
-          ssh-keyscan -H github.com >> ~/.ssh/known_hosts
-
-          # Configure SSH to use the key for GitHub
-          cat > ~/.ssh/config << EOF
-          Host github.com
-            HostName github.com
-            User git
-            IdentityFile ~/.ssh/deploy_key
-          EOF
-          chmod 600 ~/.ssh/config
+          if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Real releases must be dispatched from main, not $GITHUB_REF."
+            exit 1
+          fi
 
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Configure git to use SSH with deploy key
-        run: |
-          git remote set-url origin git@github.com:${{ github.repository }}.git
-          git config --local user.email "aws-sdk-common-runtime@amazon.com"
-          git config --local user.name "aws-crt-bot"
 
       - name: Compute next version from previous tag
         id: version
@@ -111,16 +89,160 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
+  build:
+    needs: prepare
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout the release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '16'
+
+      - name: Check the version is not on npm yet
+        run: |
+          if npm view "$PACKAGE_NAME@$VERSION" version --prefer-online 2>/dev/null | grep -qx "$VERSION"; then
+            echo "$VERSION is already on npm, cut a new release to publish another version."
+            exit 1
+          fi
+          echo "$VERSION is not on npm yet."
+
+      - name: Set the package version
+        run: |
+          sed -i -E "s/\"version\": \".+\"/\"version\": \"${VERSION}\"/" package.json
+          grep -q "\"version\": \"${VERSION}\"" package.json
+
+      # The package tarball must contain the same README version as the release commit and tag.
+      - name: Update README
+        run: |
+          sed -i -r "s/.*Latest released version:.*/Latest released version: v${VERSION}/" README.md
+          grep -q "Latest released version: v${VERSION}" README.md
+
+      - name: Build and pack
+        run: |
+          npm install
+          npm pack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ env.PACKAGE_NAME }}-${{ needs.prepare.outputs.version }}.tgz
+          if-no-files-found: error
+
+  test:
+    needs: [prepare, build]
+    permissions:
+      id-token: write
+      contents: read
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout the release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '14'
+
+      - name: Configure AWS credentials (PubSub)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CI_PUBSUB_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run the mqtt5_x509 sample against the package
+        working-directory: samples/node/mqtt/mqtt5_x509
+        run: |
+          umask 077
+          aws secretsmanager get-secret-value --secret-id "ci/PubSub/cert" --query SecretString --output text > "$RUNNER_TEMP/certificate.pem"
+          aws secretsmanager get-secret-value --secret-id "ci/PubSub/key" --query SecretString --output text > "$RUNNER_TEMP/privatekey.pem"
+          ENDPOINT=$(aws secretsmanager get-secret-value --secret-id "ci/endpoint" --query SecretString --output text)
+          npm install --only=dev --ignore-scripts
+          npm install "$RUNNER_TEMP/package/$PACKAGE_NAME-$VERSION.tgz"
+          npm run tsc
+          node dist/index.js --endpoint "$ENDPOINT" --cert "$RUNNER_TEMP/certificate.pem" --key "$RUNNER_TEMP/privatekey.pem"
+
+  finalize:
+    needs: [prepare, test]
+    permissions:
+      id-token: write
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS Credentials
+        if: ${{ !inputs.dry_run }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CI_IOT_CONTAINERS }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Retrieve deploy key and setup SSH
+        if: ${{ !inputs.dry_run }}
+        run: |
+          umask 077
+          # Retrieve the private key from Secrets Manager
+          DEPLOY_KEY=$(aws secretsmanager get-secret-value --secret-id "$DEPLOY_KEY_SECRET_ID" --query SecretString --output text | jq -r '.private_key')
+          # Set up SSH configuration
+          install -d -m 700 ~/.ssh
+          echo "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          # Add GitHub to known hosts to avoid host verification prompt
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts
+
+          # Configure SSH to use the key for GitHub
+          cat > ~/.ssh/config << EOF
+          Host github.com
+            HostName github.com
+            User git
+            IdentityFile ~/.ssh/deploy_key
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Checkout the tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure git
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" != "true" ]; then
+            git remote set-url origin git@github.com:${{ github.repository }}.git
+          fi
+          git config --local user.email "aws-sdk-common-runtime@amazon.com"
+          git config --local user.name "aws-crt-bot"
+
       - name: Update README
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           sed -i -r "s/.*Latest released version:.*/Latest released version: v${VERSION}/" README.md
           grep -q "Latest released version: v${VERSION}" README.md
 
       - name: Commit version bump
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TITLE: ${{ inputs.release_title }}
         run: |
           git add README.md
@@ -128,12 +250,14 @@ jobs:
 
       - name: Push to main
         if: ${{ !inputs.dry_run }}
-        run: git push origin main
+        # The checkout is detached at the tested commit, so push HEAD to main.
+        # This fails if main has moved since the release started.
+        run: git push origin HEAD:refs/heads/main
 
       - name: Tag the version commit
         if: ${{ !inputs.dry_run }}
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
         run: |
           git tag "$TAG_NAME"
           git push origin "refs/tags/$TAG_NAME"
@@ -141,8 +265,9 @@ jobs:
       - name: Create GitHub release
         if: ${{ !inputs.dry_run }}
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag }}
-          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
           RELEASE_TITLE: ${{ inputs.release_title }}
         run: |
           # Major version 0 is a pre-release.
@@ -165,7 +290,7 @@ jobs:
 
       - name: Commit documentation
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
         run: |
           git add --force docs/
           git commit --message="Update Docs: ${TAG_NAME}"
@@ -176,29 +301,22 @@ jobs:
         # but with 1 additional "update docs" commit.
         run: git push --force origin HEAD:refs/heads/docs
 
-      - name: Configure AWS credentials (publish)
-        if: ${{ !inputs.dry_run }}
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.CI_V2_RELEASE_S3_ROLE }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Create VERSION file and trigger publish
-        if: ${{ !inputs.dry_run }}
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          echo "$VERSION" > VERSION
-          zip VERSION.zip VERSION
-          S3_URL=$(aws secretsmanager get-secret-value --secret-id "$VERSION_SECRET_ID" --query SecretString --output text)
-          aws s3 cp VERSION.zip "$S3_URL"
-
       - name: Dry run summary
         if: ${{ inputs.dry_run }}
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag }}
-          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
           RELEASE_TITLE: ${{ inputs.release_title }}
         run: |
           git show --stat HEAD~1
-          echo "Dry run: skipped push to main, tag $TAG_NAME, release '$RELEASE_TITLE' (notes since $PREV_TAG), docs push, and publish"
+          echo "Dry run: created the release and documentation commits locally. Skipped the push to main, tag $TAG_NAME, release '$RELEASE_TITLE' (notes since $PREV_TAG), and docs push. npm publish --dry-run runs next."
+
+  publish:
+    needs: [prepare, finalize]
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      dry_run: ${{ inputs.dry_run }}
+    permissions:
+      id-token: write
+      contents: read

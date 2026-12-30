@@ -1,0 +1,74 @@
+name: Publish
+
+# Called by release.yml after every GitHub release operation succeeds.
+#   npm-publish -> verify
+# npm trusted publishing is registered for release.yml, the calling workflow, so no npm token is used.
+# On a dry run, npm-publish runs npm publish --dry-run and verify is skipped.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'The version to publish, for example 1.2.3'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run: run npm publish --dry-run without publishing'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write   # Required for npm trusted publishing
+  contents: read
+
+env:
+  PACKAGE_NAME: aws-iot-device-sdk-v2
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  npm-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+
+      # Node 24 includes npm 11.5.1+, which trusted publishing requires.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Publish to npm
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish "$PACKAGE_NAME-$VERSION.tgz" --dry-run
+          else
+            npm publish "$PACKAGE_NAME-$VERSION.tgz"
+          fi
+
+  verify:
+    needs: npm-publish
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait until npm serves the new version
+        run: |
+          # Retry with exponential backoff (15s doubling to a 2 minute cap) for up to 15 minutes.
+          delay=15
+          max_delay=120
+          deadline=$((SECONDS + 900))
+          until npm view "$PACKAGE_NAME@$VERSION" version --prefer-online 2>/dev/null | grep -qx "$VERSION"; do
+            if [ $((SECONDS + delay)) -gt $deadline ]; then
+              echo "$VERSION is still not visible on npm after 15 minutes."
+              exit 1
+            fi
+            echo "$VERSION is not visible on npm yet, retrying in ${delay}s."
+            sleep "$delay"
+            delay=$((delay * 2))
+            [ $delay -gt $max_delay ] && delay=$max_delay
+          done
+          echo "$VERSION is on npm."
