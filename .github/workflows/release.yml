@@ -1,13 +1,12 @@
 name: Release
 
 # This workflow completes every GitHub release operation before publishing to npm.
-#   prepare:  Finds the previous vMAJOR.MINOR.PATCH tag, computes the next version
-#             (patch -> {major}.{minor}.{patch+1}, minor -> {major}.{minor+1}.0) and records the main commit.
-#   build:    Builds the package tarball from that commit.
+#   prepare:  Finds the previous vMAJOR.MINOR.PATCH tag and computes the next version and tag.
+#   build:    Updates the package version and README, then builds the package tarball from the selected commit.
 #   test:     Tests the package tarball before any release changes are pushed.
 #   finalize: Updates README.md, pushes the release commit to main, tags it as v<version>, creates the
 #             GitHub release, and force-pushes the generated documentation to the `docs` branch.
-#   publish:  Calls publish.yml to publish the existing tarball to npm, verify it, and upload VERSION.zip to S3.
+#   publish:  Calls publish.yml to publish the existing tarball to npm and verify it.
 
 on:
   workflow_dispatch:
@@ -24,7 +23,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: 'Dry run: compute the version, build and test the package, create release commits locally, and run npm publish --dry-run without pushing, tagging, releasing, uploading to S3, or publishing to npm'
+        description: 'Dry run: compute the version, build and test the package, create release commits locally, and run npm publish --dry-run without pushing, tagging, releasing, or publishing to npm'
         required: false
         type: boolean
         default: false
@@ -49,6 +48,15 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       prev_tag: ${{ steps.version.outputs.prev_tag }}
     steps:
+      - name: Verify release source
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Real releases must be dispatched from main, not $GITHUB_REF."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:

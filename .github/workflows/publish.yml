@@ -1,9 +1,9 @@
 name: Publish
 
 # Called by release.yml after every GitHub release operation succeeds.
-#   npm-publish -> verify -> s3-upload
+#   npm-publish -> verify
 # npm trusted publishing is registered for release.yml, the calling workflow, so no npm token is used.
-# On a dry run, npm-publish runs npm publish --dry-run, and verify and s3-upload are skipped.
+# On a dry run, npm-publish runs npm publish --dry-run and verify is skipped.
 
 on:
   workflow_call:
@@ -13,21 +13,18 @@ on:
         required: true
         type: string
       dry_run:
-        description: 'Dry run: run npm publish --dry-run without publishing or uploading to S3'
+        description: 'Dry run: run npm publish --dry-run without publishing'
         required: false
         type: boolean
         default: false
 
 permissions:
-  id-token: write   # Required for OIDC authentication with AWS and npm
+  id-token: write   # Required for npm trusted publishing
   contents: read
 
 env:
-  AWS_REGION: us-east-1
   PACKAGE_NAME: aws-iot-device-sdk-v2
   VERSION: ${{ inputs.version }}
-  CI_V2_RELEASE_S3_ROLE: arn:aws:iam::180635532705:role/CI_V2_RELEASE_S3_ROLE
-  VERSION_SECRET_ID: ci/javascript_v2_version
 
 jobs:
   npm-publish:
@@ -75,21 +72,3 @@ jobs:
             [ $delay -gt $max_delay ] && delay=$max_delay
           done
           echo "$VERSION is on npm."
-
-  s3-upload:
-    needs: verify
-    if: ${{ !inputs.dry_run }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Configure AWS credentials (release S3)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.CI_V2_RELEASE_S3_ROLE }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Upload the VERSION file to S3
-        run: |
-          echo "$VERSION" > VERSION
-          zip VERSION.zip VERSION
-          S3_URL=$(aws secretsmanager get-secret-value --secret-id "$VERSION_SECRET_ID" --query SecretString --output text)
-          aws s3 cp VERSION.zip "$S3_URL"
